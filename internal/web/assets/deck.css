@@ -123,6 +123,16 @@ main.scroll { overflow-y: auto; }
 .blk-code { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; margin-left: 0; margin-right: 0; }
 .blk-head { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; background: var(--surface-2); }
 .blk-label { font-weight: 600; white-space: nowrap; }
+.blk-repo { font-size: 11px; font-weight: 600; color: var(--accent-text); background: var(--accent-soft); border: 1px solid var(--line); padding: 1px 8px; border-radius: 99px; white-space: nowrap; }
+.intro .prs { margin-top: 28px; display: flex; flex-direction: column; gap: 8px; font-size: 14px; }
+.intro .prs a { color: inherit; }
+.intro .prs .role { font-size: 11px; color: var(--text-3); text-transform: uppercase; letter-spacing: .04em; margin-right: 8px; }
+.fd-pr { border-top: 1px solid var(--line, rgba(127,127,127,.25)); padding-top: 14px; margin-top: 14px; }
+.fd-pr h3 { margin: 0 0 6px; font-size: 15px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.fd-pr h3 .sub { font-weight: 400; font-size: 13px; color: var(--text-3); }
+.fd-pr .fd-verdict { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 0; }
+.fd-pr .fd-verdict label { font-size: 13px; display: inline-flex; gap: 4px; align-items: center; padding: 3px 10px; border-radius: 99px; border: 1px solid var(--line, rgba(127,127,127,.3)); cursor: pointer; }
+.fd-pr .fd-verdict input { margin: 0; }
 .blk-path { font-family: var(--mono); color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 .blk-stat { margin-left: auto; font-family: var(--mono); white-space: nowrap; } .plus { color: var(--add-sg); } .minus { color: var(--del-sg); }
 .blk-tag { margin-left: auto; font-size: 11px; color: var(--q); background: var(--q-soft); padding: 1px 8px; border-radius: 99px; white-space: nowrap; }

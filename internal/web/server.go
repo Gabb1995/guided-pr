@@ -95,34 +95,67 @@ func (s *Server) Handler() http.Handler {
 
 // ---- agent API ----
 
+// maxPullRequests caps how many pull requests one session can walk through together.
+const maxPullRequests = 6
+
+// createSession pins one pull request, or several reviewed together (the first is the primary).
 func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		PullRequestURL string `json:"pullRequestUrl"`
+		PullRequestURL  string   `json:"pullRequestUrl"`
+		PullRequestURLs []string `json:"pullRequestUrls"`
 	}
 	if !decode(w, r, &req) {
 		return
 	}
-	ref, err := forge.ParsePullRequestURL(req.PullRequestURL)
-	if err != nil {
-		fail(w, 400, err.Error())
+	urls := req.PullRequestURLs
+	if req.PullRequestURL != "" {
+		urls = append([]string{req.PullRequestURL}, urls...)
+	}
+	if len(urls) == 0 || len(urls) > maxPullRequests {
+		fail(w, 400, fmt.Sprintf("give 1-%d pull request URLs", maxPullRequests))
 		return
 	}
-	pr, files, err := s.forge.LoadPullRequest(r.Context(), ref)
-	if err != nil {
-		fail(w, 502, err.Error()+"\n\n(run `guided-pr doctor` to check the "+forge.ToolFor(ref.Provider).Name+" CLI)")
-		return
+	var prs []forge.PullRequest
+	var files [][]forge.ChangedFile
+	seen := map[forge.PullRequestURL]bool{}
+	for _, u := range urls {
+		ref, err := forge.ParsePullRequestURL(u)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		if seen[ref] {
+			fail(w, 400, "the same pull request was given twice: "+u)
+			return
+		}
+		seen[ref] = true
+		pr, changed, err := s.forge.LoadPullRequest(r.Context(), ref)
+		if err != nil {
+			fail(w, 502, err.Error()+"\n\n(run `guided-pr doctor` to check the "+forge.ToolFor(ref.Provider).Name+" CLI)")
+			return
+		}
+		prs = append(prs, pr)
+		files = append(files, changed)
 	}
 	id, err := session.NewID()
 	if err != nil {
 		fail(w, 500, "could not create session id")
 		return
 	}
-	snap := session.Snapshot{SessionID: id, CreatedAt: time.Now().UTC(), PullRequest: pr, Files: files}
+	snap := session.NewSnapshot(id, prs, files)
 	if err := s.store.Create(snap); err != nil {
 		fail(w, 500, err.Error())
 		return
 	}
-	respond(w, 201, map[string]string{"id": id, "reviewUrl": "/reviews/" + id, "bundleUrl": "/api/sessions/" + id + "/bundle", "headSha": pr.HeadSHA})
+	out := map[string]any{"id": id, "reviewUrl": "/reviews/" + id, "bundleUrl": "/api/sessions/" + id + "/bundle", "headSha": snap.PullRequest.HeadSHA}
+	if snap.IsMulti() {
+		var parts []map[string]string
+		for _, p := range snap.Parts() {
+			parts = append(parts, map[string]string{"key": p.Key, "headSha": p.PullRequest.HeadSHA, "title": p.PullRequest.Title})
+		}
+		out["pullRequests"] = parts
+	}
+	respond(w, 201, out)
 }
 
 func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) (session.Snapshot, bool) {
@@ -144,9 +177,9 @@ func (s *Server) bundle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) reader(snap session.Snapshot) deck.FileReader {
-	return func(ctx context.Context, sha, path string) ([]byte, error) {
-		return s.forge.ReadFile(ctx, snap.PullRequest, sha, path)
+func (s *Server) reader() deck.FileReader {
+	return func(ctx context.Context, pr forge.PullRequest, sha, path string) ([]byte, error) {
+		return s.forge.ReadFile(ctx, pr, sha, path)
 	}
 }
 
@@ -164,7 +197,7 @@ func (s *Server) putDeck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	blocks := d.AllBlocks()
-	if err := deck.Resolve(r.Context(), blocks, snap, s.reader(snap)); err != nil {
+	if err := deck.Resolve(r.Context(), blocks, snap, s.reader()); err != nil {
 		fail(w, 422, err.Error())
 		return
 	}
@@ -189,6 +222,7 @@ type nextQuestion struct {
 
 type contextHunk struct {
 	ID    string `json:"id"`
+	PR    string `json:"pr,omitempty"` // multi-PR sessions: the pull request that changes this hunk
 	Path  string `json:"path"`
 	Patch string `json:"patch"`
 }
@@ -247,8 +281,11 @@ func (s *Server) next(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if h, f, ok := snap.Hunk(hunkID); ok {
+	if h, f, part, ok := snap.Locate(hunkID); ok {
 		out.Hunk = &contextHunk{ID: h.ID, Path: f.Path, Patch: h.Patch}
+		if snap.IsMulti() {
+			out.Hunk.PR = part.Key
+		}
 	}
 	if q.ParentID != "" {
 		out.Parent = s.parent(snap.SessionID, q.ParentID)
@@ -330,7 +367,7 @@ func (s *Server) answer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	blocks := deck.BlockPointers(a.Blocks)
-	if err := deck.Resolve(r.Context(), blocks, snap, s.reader(snap)); err != nil {
+	if err := deck.Resolve(r.Context(), blocks, snap, s.reader()); err != nil {
 		fail(w, 422, err.Error())
 		return
 	}
@@ -368,13 +405,18 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
+	var parts []map[string]any
+	for _, p := range snap.Parts() {
+		parts = append(parts, map[string]any{"key": p.Key, "pullRequest": p.PullRequest, "host": p.PullRequest.HostName()})
+	}
 	respond(w, 200, map[string]any{
-		"pullRequest": snap.PullRequest,
-		"host":        snap.PullRequest.HostName(),
-		"deck":        d,
-		"hunks":       hunkViews(snap),
-		"events":      events,
-		"listening":   s.hub.Listening(snap.SessionID),
+		"pullRequest":  snap.PullRequest,
+		"pullRequests": parts,
+		"host":         snap.PullRequest.HostName(),
+		"deck":         d,
+		"hunks":        hunkViews(snap),
+		"events":       events,
+		"listening":    s.hub.Listening(snap.SessionID),
 	})
 }
 
@@ -492,8 +534,9 @@ func (s *Server) comment(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
-	if s.submitted(snap.SessionID) {
-		fail(w, 409, "the review was already submitted")
+	_, _, part, _ := snap.Locate(req.HunkID)
+	if s.submitted(snap, part.Key) {
+		fail(w, 409, "the review of "+part.Key+" was already submitted")
 		return
 	}
 	id, err := session.NewID()
@@ -509,18 +552,36 @@ func (s *Server) comment(w http.ResponseWriter, r *http.Request) {
 	respond(w, 201, ev)
 }
 
-// submitted reports whether the review was already sent, in this or the older one-comment-at-a-time flow.
-func (s *Server) submitted(id string) bool {
-	events, _ := s.store.Events(id)
+// submitted reports whether the review of one pull request was already sent, in this or the older
+// one-comment-at-a-time flow.
+func (s *Server) submitted(snap session.Snapshot, key string) bool {
+	events, _ := s.store.Events(snap.SessionID)
 	for _, ev := range events {
-		if ev.Type == session.EventSubmitted || ev.Type == session.EventApproved {
+		if submittedKey(snap, ev) == key {
 			return true
 		}
 	}
 	return false
 }
 
+// submittedKey is the pull request a submitted (or legacy approved) event belongs to, or "" for other events.
+// Events written before multi-PR sessions carry no pr and belong to the primary.
+func submittedKey(snap session.Snapshot, ev session.Event) string {
+	if ev.Type != session.EventSubmitted && ev.Type != session.EventApproved {
+		return ""
+	}
+	var d struct {
+		PR string `json:"pr"`
+	}
+	_ = json.Unmarshal(ev.Data, &d)
+	if d.PR == "" {
+		return session.PartKey(snap.PullRequest)
+	}
+	return d.PR
+}
+
 type reviewRequest struct {
+	PR       string `json:"pr,omitempty"` // multi-PR sessions: which pull request this review is for
 	Verdict  string `json:"verdict"`
 	Body     string `json:"body"`
 	Comments []struct {
@@ -530,13 +591,15 @@ type reviewRequest struct {
 }
 
 type submittedReview struct {
+	PR       string          `json:"pr,omitempty"`
 	Verdict  string          `json:"verdict"`
 	Body     string          `json:"body,omitempty"`
 	Comments []queuedComment `json:"comments"`
 }
 
 // review sends the queued comments the reviewer kept (with their final wording) and the verdict to the forge.
-// Only the browser calls this, and only for the reviewed commit.
+// Only the browser calls this, and only for the reviewed commit. In a multi-PR session each pull request
+// gets its own review: req.pr picks it, and only comments on that PR's hunks may be included.
 func (s *Server) review(w http.ResponseWriter, r *http.Request) {
 	snap, ok := s.snapshot(w, r)
 	if !ok {
@@ -546,7 +609,12 @@ func (s *Server) review(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	pr := snap.PullRequest
+	part, ok := snap.Part(req.PR)
+	if !ok {
+		fail(w, 400, "unknown pull request "+req.PR)
+		return
+	}
+	pr := part.PullRequest
 	switch req.Verdict {
 	case forge.VerdictApprove, forge.VerdictComment:
 	case forge.VerdictRequestChanges:
@@ -574,10 +642,11 @@ func (s *Server) review(w http.ResponseWriter, r *http.Request) {
 	}
 	queued := map[string]queuedComment{}
 	for _, ev := range events {
-		switch ev.Type {
-		case session.EventSubmitted, session.EventApproved:
+		if submittedKey(snap, ev) == part.Key {
 			fail(w, 409, "the review was already submitted")
 			return
+		}
+		switch ev.Type {
 		case session.EventQueued:
 			var q queuedComment
 			if json.Unmarshal(ev.Data, &q) == nil {
@@ -586,6 +655,9 @@ func (s *Server) review(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out := submittedReview{Verdict: req.Verdict, Body: req.Body}
+	if snap.IsMulti() {
+		out.PR = part.Key
+	}
 	review := forge.Review{Verdict: req.Verdict, Body: req.Body}
 	seen := map[string]bool{}
 	for _, c := range req.Comments {
@@ -603,6 +675,10 @@ func (s *Server) review(w http.ResponseWriter, r *http.Request) {
 		start, end, file, err := deck.CommentLines(snap, q.HunkID, q.Side, q.StartLine, q.EndLine)
 		if err != nil {
 			fail(w, 400, err.Error())
+			return
+		}
+		if _, _, owner, _ := snap.Locate(q.HunkID); owner.Key != part.Key {
+			fail(w, 400, "comment "+c.ID+" is on "+owner.Key+", not "+part.Key)
 			return
 		}
 		review.Comments = append(review.Comments, forge.Comment{Path: file.Path, OldPath: file.Previous, Body: q.Body, CommitSHA: pr.HeadSHA, Start: start, End: end})

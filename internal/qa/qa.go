@@ -17,6 +17,7 @@ import (
 // Selection is the code the reviewer pointed at when asking.
 type Selection struct {
 	HunkID    string `json:"hunkId,omitempty"`
+	PR        string `json:"pr,omitempty"` // multi-PR sessions: the pull request the lines belong to
 	Path      string `json:"path"`
 	Ref       string `json:"ref,omitempty"` // for code blocks outside the diff: head | base
 	Side      string `json:"side"`          // old | new

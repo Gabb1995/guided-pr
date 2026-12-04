@@ -4,6 +4,7 @@ package session
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,31 +20,117 @@ import (
 var ErrNotFound = errors.New("review session not found")
 
 // Snapshot is the pull request pinned to one head SHA. It never changes after creation.
+//
+// A session can also hold related pull requests (e.g. the backend PR that a frontend PR depends on), each
+// pinned to its own head SHA, so one walkthrough can follow a change across repositories. PullRequest and
+// Files are the primary PR; Related are the others, in the order they were given.
 type Snapshot struct {
 	SessionID   string              `json:"sessionId"`
 	CreatedAt   time.Time           `json:"createdAt"`
 	PullRequest forge.PullRequest   `json:"pullRequest"`
 	Files       []forge.ChangedFile `json:"files"`
+	Related     []Part              `json:"related,omitempty"`
+}
+
+// Part is one pull request of a session and the files it changes. Key identifies it in decks, hunk views
+// and reviews: "owner/repo#number".
+type Part struct {
+	Key         string              `json:"key"`
+	PullRequest forge.PullRequest   `json:"pullRequest"`
+	Files       []forge.ChangedFile `json:"files"`
+}
+
+// PartKey is the stable name of a pull request inside a session.
+func PartKey(pr forge.PullRequest) string {
+	return fmt.Sprintf("%s/%s#%d", pr.Owner, pr.Repo, pr.Number)
+}
+
+// NewSnapshot pins the primary pull request and any related ones. Hunk IDs are content-addressed per file,
+// so two repositories could produce the same ID for an identical change to the same path; a related PR's
+// colliding hunks are re-keyed with the PR's key so every ID in the session stays unique.
+func NewSnapshot(id string, prs []forge.PullRequest, files [][]forge.ChangedFile) Snapshot {
+	snap := Snapshot{SessionID: id, CreatedAt: time.Now().UTC(), PullRequest: prs[0], Files: files[0]}
+	seen := map[string]bool{}
+	for _, hid := range snap.HunkIDs() {
+		seen[hid] = true
+	}
+	for i := 1; i < len(prs); i++ {
+		key := PartKey(prs[i])
+		for fi := range files[i] {
+			for hi := range files[i][fi].Hunks {
+				h := &files[i][fi].Hunks[hi]
+				if seen[h.ID] {
+					digest := sha256.Sum256([]byte(key + "\x00" + h.ID))
+					h.ID = "hunk:" + hex.EncodeToString(digest[:])[:12]
+				}
+				seen[h.ID] = true
+			}
+		}
+		snap.Related = append(snap.Related, Part{Key: key, PullRequest: prs[i], Files: files[i]})
+	}
+	return snap
+}
+
+// IsMulti reports whether the session spans more than one pull request.
+func (s Snapshot) IsMulti() bool { return len(s.Related) > 0 }
+
+// Parts lists every pull request of the session, the primary first.
+func (s Snapshot) Parts() []Part {
+	return append([]Part{{Key: PartKey(s.PullRequest), PullRequest: s.PullRequest, Files: s.Files}}, s.Related...)
+}
+
+// Part finds a pull request by reference: "" is the primary; otherwise the full key ("owner/repo#7"),
+// "repo#7", or just "repo" / "owner/repo" when only one PR of the session is in that repository.
+func (s Snapshot) Part(ref string) (Part, bool) {
+	parts := s.Parts()
+	if ref == "" {
+		return parts[0], true
+	}
+	var match []Part
+	for _, p := range parts {
+		pr := p.PullRequest
+		full := pr.Owner + "/" + pr.Repo
+		switch ref {
+		case p.Key, fmt.Sprintf("%s#%d", pr.Repo, pr.Number):
+			return p, true
+		case full, pr.Repo:
+			match = append(match, p)
+		}
+	}
+	if len(match) == 1 {
+		return match[0], true
+	}
+	return Part{}, false
+}
+
+// Locate finds a hunk, the file it belongs to and the pull request that changes it.
+func (s Snapshot) Locate(id string) (forge.Hunk, forge.ChangedFile, Part, bool) {
+	for _, p := range s.Parts() {
+		for _, f := range p.Files {
+			for _, h := range f.Hunks {
+				if h.ID == id {
+					return h, f, p, true
+				}
+			}
+		}
+	}
+	return forge.Hunk{}, forge.ChangedFile{}, Part{}, false
 }
 
 // Hunk finds a hunk and the file it belongs to.
 func (s Snapshot) Hunk(id string) (forge.Hunk, forge.ChangedFile, bool) {
-	for _, f := range s.Files {
-		for _, h := range f.Hunks {
-			if h.ID == id {
-				return h, f, true
-			}
-		}
-	}
-	return forge.Hunk{}, forge.ChangedFile{}, false
+	h, f, _, ok := s.Locate(id)
+	return h, f, ok
 }
 
-// HunkIDs lists every hunk in diff order.
+// HunkIDs lists every hunk in diff order, the primary PR first.
 func (s Snapshot) HunkIDs() []string {
 	var ids []string
-	for _, f := range s.Files {
-		for _, h := range f.Hunks {
-			ids = append(ids, h.ID)
+	for _, p := range s.Parts() {
+		for _, f := range p.Files {
+			for _, h := range f.Hunks {
+				ids = append(ids, h.ID)
+			}
 		}
 	}
 	return ids

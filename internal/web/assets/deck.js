@@ -2,7 +2,7 @@
 // slides placed after the slide they were asked on; answers stream in from the agent over server-sent events.
 (function () {
   'use strict';
-  const { render, md, esc, el, short, VISUAL } = Blocks;
+  const { render, md, esc, el, short, prLabel, VISUAL } = Blocks;
   const $ = id => document.getElementById(id);
   const sessionId = location.pathname.split('/').filter(Boolean).pop();
   const api = p => `/api/sessions/${sessionId}${p}`;
@@ -13,7 +13,7 @@
   const questions = new Map(); // qid -> {q, status, answer}
   const queued = new Map();    // comment id -> queued comment, in the order they were added
   const legacy = [];           // comments posted one by one by older versions
-  let sent = null;             // the submitted review: {verdict, body, comments}
+  const sentBy = new Map();    // pull request key -> its submitted review: {verdict, body, comments}
   let lastSeq = 0, finished = false, listening = false, replaying = true;
 
   async function post(path, body) {
@@ -22,15 +22,24 @@
     return res.status === 204 ? null : res.json();
   }
 
+  // A session reviews one pull request, or several together (e.g. frontend + backend); the first is primary.
+  const parts = () => V.pullRequests || [{ key: '', pullRequest: V.pullRequest, host: V.host }];
+  const multi = () => parts().length > 1;
+  const primaryKey = () => parts()[0].key;
+  const prOf = hunkId => (V.hunks[hunkId] && V.hunks[hunkId].pr) || primaryKey();
+  const partOf = key => parts().find(p => p.key === key) || parts()[0];
+  const sentFor = key => sentBy.get(key) || null;
+
   const ctx = {
     get hunks() { return V.hunks; }, get host() { return V.host; },
+    hostOf: hunkId => partOf(prOf(hunkId)).host,
     queueComment: async c => { applyEvent(await post('/comments', c)); },
     commentState: b => {
       const k = keyOf(b), q = [...queued.values()].find(c => keyOf(c) === k), l = legacy.find(c => keyOf(c) === k);
-      if (q) { const s = sent && sent.comments.find(c => c.id === q.id); return { state: sent ? 'sent' : 'queued', body: s ? s.body : q.body }; }
+      if (q) { const sent = sentFor(prOf(q.hunkId)), s = sent && sent.comments.find(c => c.id === q.id); return { state: sent ? 'sent' : 'queued', body: s ? s.body : q.body }; }
       return l ? { state: 'sent', body: l.body } : null;
     },
-    reviewSent: () => !!sent,
+    reviewSent: b => !!sentFor(b && b.hunkId ? prOf(b.hunkId) : primaryKey()),
   };
 
   const keyOf = c => [c.hunkId, c.side, c.startLine, c.endLine].join('|');
@@ -83,9 +92,9 @@
         break;
       }
       case 'queued': queued.set(d.id, d); updateCount(); break;
-      case 'submitted': sent = { verdict: d.verdict, body: d.body || '', comments: d.comments || [] }; updateCount(); updateFinish(); break;
+      case 'submitted': sentBy.set(d.pr || primaryKey(), { verdict: d.verdict, body: d.body || '', comments: d.comments || [] }); updateCount(); updateFinish(); break;
       case 'comment': legacy.push(d); updateCount(); break;
-      case 'approved': sent = { verdict: 'approve', body: '', comments: legacy.slice() }; updateFinish(); break;
+      case 'approved': sentBy.set(primaryKey(), { verdict: 'approve', body: '', comments: legacy.slice() }); updateFinish(); break;
       case 'ended': finished = true; updateFinish(); break;
       case 'presence': listening = !!d.listening; updatePresence(); break;
     }
@@ -121,9 +130,10 @@
   function introView() {
     const d = V.deck, pr = V.pullRequest, sec = el('section', 'intro');
     const t = d.intro.ticket;
-    sec.innerHTML = `<div class="eyebrow">${esc(V.host)} · !${pr.number}</div><h1>${esc(d.intro.title)}</h1><div class="story">${md(d.intro.story)}</div>
+    const prList = multi() ? `<div class="prs">${parts().map((p, n) => `<div><span class="role">${n ? 'Related' : 'Primary'}</span><a href="${esc(p.pullRequest.htmlUrl)}" target="_blank" rel="noreferrer">${esc(prLabel(p.key))}</a> · ${esc(p.pullRequest.title)}${p.pullRequest.sourceBranch ? ` · <span class="sub">${esc(p.pullRequest.sourceBranch)}</span>` : ''} · ${esc(p.pullRequest.headSha.slice(0, 10))}</div>`).join('')}</div>` : '';
+    sec.innerHTML = `<div class="eyebrow">${multi() ? `${parts().length} pull requests reviewed together` : `${esc(V.host)} · !${pr.number}`}</div><h1>${esc(d.intro.title)}</h1><div class="story">${md(d.intro.story)}</div>${prList}
       <div class="meta">${t ? `<span>${t.url ? `<a href="${esc(t.url)}" target="_blank" rel="noreferrer">${esc(t.key)}</a>` : esc(t.key)}${t.title ? ' · ' + esc(t.title) : ''}</span>` : ''}
-      ${pr.sourceBranch ? `<span>${esc(pr.sourceBranch)}</span>` : ''}<span>${esc(pr.headSha.slice(0, 10))}</span>
+      ${!multi() && pr.sourceBranch ? `<span>${esc(pr.sourceBranch)}</span>` : ''}${multi() ? '' : `<span>${esc(pr.headSha.slice(0, 10))}</span>`}
       <span>${d.chapters.length} chapter${d.chapters.length > 1 ? 's' : ''}</span></div>`;
     const start = el('button', 'start', 'Start the walkthrough →'); start.onclick = () => go(1); sec.append(start);
     return sec;
@@ -141,12 +151,12 @@
     for (let n = sel.startLine; n <= sel.endLine; n++) keys.push(sel.side + ':' + n);
     const mark = b => {
       if (b.type === 'compare') return { ...b, left: mark(b.left), right: mark(b.right) };
-      const hit = (b.type === 'hunk' && b.hunkId === sel.hunkId) || (b.type === 'code' && !sel.hunkId && b.path === sel.path && b.ref === sel.ref);
+      const hit = (b.type === 'hunk' && b.hunkId === sel.hunkId) || (b.type === 'code' && !sel.hunkId && b.path === sel.path && b.ref === sel.ref && (b.pr || '') === (sel.pr || ''));
       return hit ? { ...b, focusKeys: keys } : b;
     };
     return blocks.map(mark);
   }
-  const selLabel = s => s ? `${short(s.path)}:${s.startLine}${s.endLine !== s.startLine ? '–' + s.endLine : ''}` : '';
+  const selLabel = s => s ? `${s.pr ? prLabel(s.pr) + ' · ' : ''}${short(s.path)}:${s.startLine}${s.endLine !== s.startLine ? '–' + s.endLine : ''}` : '';
 
   function slideView(t) {
     const sec = el('section', 'split');
@@ -213,7 +223,7 @@
     const side = rows[rows.length - 1].dataset.side;
     const same = rows.filter(r => r.dataset.side === side);
     const d = same[0].dataset, lines = same.map(r => +r.dataset.line);
-    sel = { hunkId: d.hunk || undefined, path: d.path, ref: d.ref || undefined, side, startLine: Math.min(...lines), endLine: Math.max(...lines),
+    sel = { hunkId: d.hunk || undefined, pr: d.pr || undefined, path: d.path, ref: d.ref || undefined, side, startLine: Math.min(...lines), endLine: Math.max(...lines),
       code: rows.map(r => r.querySelector('code').textContent).join('\n') };
     setCtx(); popup(rows[rows.length - 1]);
   }
@@ -254,7 +264,7 @@
     if (!t) return;
     if (t.kind === 'intro') c.textContent = 'Whole MR';
     else if (t.kind === 'answer') c.textContent = 'Follow-up';
-    else { const h = visualBlocks(t).find(b => b.type === 'hunk'); c.textContent = h ? short(V.hunks[h.hunkId].path) : t.chapter.title; }
+    else { const h = visualBlocks(t).find(b => b.type === 'hunk'), hv = h && V.hunks[h.hunkId]; c.textContent = hv ? (hv.pr ? prLabel(hv.pr) + ' · ' : '') + short(hv.path) : t.chapter.title; }
   }
 
   // ---------- asking ----------
@@ -278,10 +288,11 @@
   }
   const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
   function updateCount() {
-    const n = sent ? sent.comments.length : legacy.length + queued.size;
-    $('cmCount').hidden = !n;
-    $('cmCount').textContent = sent || legacy.length ? `${plural(n, 'comment')} sent` : `${plural(n, 'comment')} queued`;
-    $('cmCount').classList.toggle('queued', !sent && !legacy.length);
+    const waiting = [...queued.values()].filter(c => !sentFor(prOf(c.hunkId))).length;
+    const done = legacy.length + [...sentBy.values()].reduce((n, r) => n + r.comments.length, 0);
+    $('cmCount').hidden = !waiting && !done;
+    $('cmCount').textContent = waiting ? `${plural(waiting, 'comment')} queued` : `${plural(done, 'comment')} sent`;
+    $('cmCount').classList.toggle('queued', !!waiting);
   }
   let toastTimer;
   function toast(text, action) {
@@ -298,12 +309,20 @@
   const VERDICT = { approve: 'Approved', comment: 'Commented', request_changes: 'Changes requested' };
   const whereOf = c => { const h = V.hunks[c.hunkId]; return `${h ? h.path : ''}:${c.startLine}${c.endLine !== c.startLine ? '–' + c.endLine : ''}${c.side === 'old' ? ' (old)' : ''}`; };
   function updateFinish() {
-    const b = $('finish');
-    b.textContent = sent ? `${VERDICT[sent.verdict]}${finished ? ' · finished' : ''}` : finished ? 'Finished' : 'Finish';
-    b.classList.toggle('done', finished || !!sent);
-    b.title = sent || finished ? 'Show your review' : 'Send your review and tell the agent you’re done';
+    const b = $('finish'), sent = sentFor(primaryKey());
+    if (multi()) {
+      const n = sentBy.size;
+      b.textContent = n ? `${n}/${parts().length} reviews sent${finished ? ' · finished' : ''}` : finished ? 'Finished' : 'Finish';
+      b.classList.toggle('done', finished || n === parts().length);
+    } else {
+      b.textContent = sent ? `${VERDICT[sent.verdict]}${finished ? ' · finished' : ''}` : finished ? 'Finished' : 'Finish';
+      b.classList.toggle('done', finished || !!sent);
+    }
+    b.title = sentBy.size || finished ? 'Show your review' : 'Send your review and tell the agent you’re done';
   }
   function finishDialog() {
+    if (multi()) return finishDialogMulti();
+    const sent = sentFor(primaryKey());
     const dlg = $('finishDlg'), body = el('div', 'fd-body'), actions = el('div', 'fd-actions');
     const end = async () => { if (!finished) await post('/end', {}); };
     const btn = (label, cls, fn) => { const b = el('button', cls, esc(label)); b.onclick = fn; actions.append(b); return b; };
@@ -370,6 +389,100 @@
     dlg.replaceChildren(body, actions); dlg.showModal();
     actions.querySelector('.primary').focus();
   }
+  // Several pull requests: one section per PR with its own comments, summary and verdict. Each PR gets its
+  // own review on its forge; a PR whose review was already sent shows what was sent.
+  function finishDialogMulti() {
+    const dlg = $('finishDlg'), body = el('div', 'fd-body'), actions = el('div', 'fd-actions');
+    const end = async () => { if (!finished) await post('/end', {}); };
+    const btn = (label, cls, fn) => { const b = el('button', cls, esc(label)); b.onclick = fn; actions.append(b); return b; };
+    const busy = on => dlg.querySelectorAll('button, textarea, input').forEach(b => { b.disabled = on; });
+    const commentList = (items, editable) => {
+      const ul = el('ul', 'fd-comments');
+      items.forEach(c => {
+        const li = el('li', null, `<div class="where"><span>${esc(whereOf(c))}</span></div>`);
+        if (editable) {
+          const ta = el('textarea'); ta.value = c.body; ta.rows = 2; ta.oninput = () => { c.body = ta.value; };
+          const fit = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 2 + 'px'; }; ta.addEventListener('input', fit); requestAnimationFrame(fit);
+          const drop = el('button', 'drop', 'Drop');
+          drop.onclick = () => { c.dropped = !c.dropped; li.classList.toggle('dropped', c.dropped); ta.disabled = c.dropped; drop.textContent = c.dropped ? 'Undo' : 'Drop'; };
+          li.querySelector('.where').append(drop); li.append(ta);
+        } else li.append(el('div', 'body', md(c.body)));
+        ul.append(li);
+      });
+      return ul;
+    };
+
+    const plans = [];
+    body.innerHTML = `<h2>${finished ? 'Review finished' : 'Finish the review'}</h2>
+      <p>Each pull request gets its own review. Choose what to send for each one.</p>`;
+    parts().forEach(p => {
+      const sec = el('div', 'fd-pr');
+      sec.innerHTML = `<h3>${esc(prLabel(p.key))}<span class="sub">${esc(p.pullRequest.title)} · ${esc(p.host)}</span></h3>`;
+      body.append(sec);
+      const sent = sentFor(p.key);
+      if (sent) {
+        sec.insertAdjacentHTML('beforeend', `<span class="approved">✓ ${esc(VERDICT[sent.verdict])} on ${esc(p.host)}</span>`);
+        if (sent.body) sec.append(el('div', 'fd-summary', md(sent.body)));
+        if (sent.comments.length) sec.append(commentList(sent.comments, false));
+        return;
+      }
+      const draft = [...queued.values()].filter(c => prOf(c.hunkId) === p.key).map(c => ({ ...c, dropped: false }));
+      sec.insertAdjacentHTML('beforeend', `<p>${draft.length ? `${plural(draft.length, 'comment')} queued. Edit or drop any before sending.` : 'No comments queued.'}</p>`);
+      if (draft.length) sec.append(commentList(draft, true));
+      const summary = el('textarea', 'fd-sum'); summary.rows = 2; summary.placeholder = 'Overall comment (optional)';
+      sec.append(summary);
+      const plan = { part: p, draft, summary, verdict: draft.length ? 'comment' : 'skip' };
+      const choices = [['skip', 'Don’t send'], ['comment', 'Comment'], ['approve', 'Approve']];
+      if (p.host === 'GitHub') choices.push(['request_changes', 'Request changes']);
+      const row = el('div', 'fd-verdict');
+      choices.forEach(([v, label]) => {
+        const l = el('label', null, `<input type="radio" name="v-${esc(p.key)}" value="${v}"${v === plan.verdict ? ' checked' : ''}> ${esc(label)}`);
+        l.querySelector('input').onchange = () => { plan.verdict = v; renderActions(); };
+        row.append(l);
+      });
+      sec.append(row);
+      plans.push(plan);
+    });
+    if (!finished) body.insertAdjacentHTML('beforeend', '<p class="fd-note">Finishing stops the agent listening for questions.</p>');
+
+    const chosen = () => plans.filter(p => !p.done && p.verdict !== 'skip');
+    async function sendAll(b) {
+      for (const p of chosen()) {
+        const kept = p.draft.filter(c => !c.dropped);
+        if (kept.some(c => !c.body.trim())) { toast(`${prLabel(p.part.key)}: a comment is empty. Write something or drop it.`); return; }
+        if (p.verdict !== 'approve' && !kept.length && !p.summary.value.trim()) { toast(`${prLabel(p.part.key)}: nothing to send. Add a summary, approve, or choose “Don’t send”.`); return; }
+      }
+      const label = b.textContent; busy(true); b.textContent = 'Sending…';
+      for (const p of chosen()) {
+        try {
+          applyEvent(await post('/review', { pr: p.part.key, verdict: p.verdict, body: p.summary.value,
+            comments: p.draft.filter(c => !c.dropped).map(c => ({ id: c.id, body: c.body })) }));
+          p.done = true;
+        } catch (e) {
+          toast(`Could not send the review of ${prLabel(p.part.key)}: ${e.message}`);
+          busy(false); b.textContent = label; renderActions();
+          return;
+        }
+      }
+      try { await end(); } catch (e) { toast(e.message); }
+      dlg.close(); toast('Reviews sent');
+    }
+    function renderActions() {
+      actions.replaceChildren();
+      const n = chosen().length;
+      btn(finished ? 'Close' : 'Cancel', null, () => dlg.close());
+      if (!finished && n) btn('Finish without sending', 'quiet', async () => {
+        const waiting = plans.reduce((k, p) => k + p.draft.length, 0);
+        if (waiting && !confirm(`Discard ${plural(waiting, 'queued comment')}? Nothing more is sent.`)) return;
+        busy(true); try { await end(); dlg.close(); } catch (e) { toast(e.message); busy(false); }
+      });
+      if (n) btn(`Send ${plural(n, 'review')}${finished ? '' : ' & finish'}`, 'primary', e => sendAll(e.currentTarget));
+      else if (!finished) btn('Finish', 'primary', async () => { busy(true); try { await end(); dlg.close(); } catch (e) { toast(e.message); busy(false); } });
+    }
+    renderActions();
+    dlg.replaceChildren(body, actions); dlg.showModal();
+    const primary = actions.querySelector('.primary'); if (primary) primary.focus();
+  }
   $('finish').onclick = () => { if (V) finishDialog(); };
   addEventListener('keydown', e => {
     if ($('finishDlg').open) return;
@@ -387,7 +500,8 @@
     V = await res.json();
     document.title = V.pullRequest.title;
     $('prTitle').textContent = V.pullRequest.title; $('prTitle').href = V.pullRequest.htmlUrl;
-    $('prMeta').textContent = `${V.pullRequest.owner}/${V.pullRequest.repo} !${V.pullRequest.number} · ${V.pullRequest.headSha.slice(0, 10)}`;
+    $('prMeta').textContent = `${V.pullRequest.owner}/${V.pullRequest.repo} !${V.pullRequest.number} · ${V.pullRequest.headSha.slice(0, 10)}` +
+      (multi() ? ' · with ' + parts().slice(1).map(p => prLabel(p.key)).join(', ') : '');
     buildTrack();
     listening = V.listening; updatePresence();
     (V.events || []).forEach(applyEvent);

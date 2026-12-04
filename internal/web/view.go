@@ -8,6 +8,7 @@ import (
 
 // hunkView is a hunk ready to render: rows carry both sides' line numbers and highlighted HTML.
 type hunkView struct {
+	PR        string    `json:"pr,omitempty"` // multi-PR sessions: the pull request that changes this hunk
 	Path      string    `json:"path"`
 	Additions int       `json:"additions"`
 	Deletions int       `json:"deletions"`
@@ -23,9 +24,19 @@ type hunkRow struct {
 
 func hunkViews(snap session.Snapshot) map[string]hunkView {
 	out := map[string]hunkView{}
-	for _, f := range snap.Files {
+	for _, p := range snap.Parts() {
+		addHunkViews(out, p, snap.IsMulti())
+	}
+	return out
+}
+
+func addHunkViews(out map[string]hunkView, p session.Part, multi bool) {
+	for _, f := range p.Files {
 		for _, h := range f.Hunks {
 			v := hunkView{Path: f.Path}
+			if multi {
+				v.PR = p.Key
+			}
 			for _, l := range forge.HunkLines(h) {
 				row := hunkRow{Kind: l.Kind, HTML: highlight(f.Path, l.Text)}
 				switch l.Kind {
@@ -43,7 +54,6 @@ func hunkViews(snap session.Snapshot) map[string]hunkView {
 			out[h.ID] = v
 		}
 	}
-	return out
 }
 
 // highlightBlocks adds highlighted HTML to resolved code rows.

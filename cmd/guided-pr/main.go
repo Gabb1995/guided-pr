@@ -29,7 +29,8 @@ const usage = `usage:
   guided-pr stop | status | version            (status with no arguments: is the server running?)
   guided-pr install-skill --claude|--opencode   install the agent skill
   guided-pr serve  [--addr 127.0.0.1:8787] [--data-dir DIR]   run in the foreground
-  guided-pr new    URL                         create a session; prints {id, reviewUrl, bundleUrl}
+  guided-pr new    URL [URL...]                create a session; prints {id, reviewUrl, bundleUrl}
+                                               (several URLs: one walkthrough across related PRs, first is primary)
   guided-pr bundle SESSION                     print the analysis bundle (diff pinned to the head SHA)
   guided-pr deck   SESSION FILE                import a review-deck.v1 file
   guided-pr next   SESSION [--wait 25m]        wait for the reviewer's next question and print it
@@ -82,8 +83,12 @@ func main() {
 	case "install-skill":
 		installSkill(*forClaude, *forOpenCode)
 	case "new":
-		need(1)
-		c.print(c.do("POST", "/api/sessions", map[string]string{"pullRequestUrl": positional[0]}))
+		// Several URLs make one session that reviews them together (e.g. a frontend PR and its backend PR);
+		// the first is the primary.
+		if len(positional) < 1 {
+			die(2, usage)
+		}
+		c.print(c.do("POST", "/api/sessions", map[string][]string{"pullRequestUrls": positional}))
 	case "bundle":
 		need(1)
 		c.print(c.do("GET", "/api/sessions/"+positional[0]+"/bundle", nil))

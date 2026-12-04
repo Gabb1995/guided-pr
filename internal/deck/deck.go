@@ -66,7 +66,8 @@ type Answer struct {
 // Block is one view. Which fields apply depends on Type:
 //
 //	hunk     hunkId, [side, startLine, endLine] to highlight lines, [label], [notes]
-//	code     path, ref (head|base), startLine, endLine, [label], [notes]; the server fills rows from the forge
+//	code     path, ref (head|base), startLine, endLine, [pr], [label], [notes]; the server fills rows from the forge.
+//	         pr names which pull request's repository to read in a multi-PR session (default: the primary).
 //	diagram  mermaid, [caption]
 //	table    columns, cells (one []string per row, same length as columns), [caption]
 //	compare  left, right (each a hunk or code block), [caption]
@@ -77,6 +78,7 @@ type Block struct {
 	HunkID    string `json:"hunkId,omitempty"`
 	Path      string `json:"path,omitempty"`
 	Ref       string `json:"ref,omitempty"`
+	PR        string `json:"pr,omitempty"` // code blocks: which pull request's repository (multi-PR sessions)
 	Side      string `json:"side,omitempty"`
 	StartLine int    `json:"startLine,omitempty"`
 	EndLine   int    `json:"endLine,omitempty"`
@@ -111,17 +113,27 @@ type Row struct {
 // ticketKeyPattern finds Jira-style keys such as PAY-1070.
 var ticketKeyPattern = regexp.MustCompile(`\b[A-Z][A-Z0-9]+-[1-9][0-9]*\b`)
 
-// TicketKeys returns the ticket keys named in the MR's title and source branch, in order, without duplicates.
-func TicketKeys(pr forge.PullRequest) []string {
+// TicketKeys returns the ticket keys named in the MRs' titles and source branches, in order, without duplicates.
+func TicketKeys(prs ...forge.PullRequest) []string {
 	var keys []string
 	seen := map[string]bool{}
-	for _, k := range ticketKeyPattern.FindAllString(pr.Title+" "+pr.SourceBranch, -1) {
-		if !seen[k] {
-			seen[k] = true
-			keys = append(keys, k)
+	for _, pr := range prs {
+		for _, k := range ticketKeyPattern.FindAllString(pr.Title+" "+pr.SourceBranch, -1) {
+			if !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
 		}
 	}
 	return keys
+}
+
+func pullRequests(snap session.Snapshot) []forge.PullRequest {
+	var out []forge.PullRequest
+	for _, p := range snap.Parts() {
+		out = append(out, p.PullRequest)
+	}
+	return out
 }
 
 var idPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
@@ -149,7 +161,7 @@ func Validate(d Deck, snap session.Snapshot) error {
 	if strings.TrimSpace(d.Intro.Title) == "" || strings.TrimSpace(d.Intro.Story) == "" {
 		add("intro.title and intro.story are required")
 	}
-	validateTicket(d.Intro, TicketKeys(snap.PullRequest), add)
+	validateTicket(d.Intro, TicketKeys(pullRequests(snap)...), add)
 	if len(d.Chapters) == 0 {
 		add("at least one chapter is required")
 	}
@@ -270,6 +282,9 @@ func validateBlock(b Block, snap session.Snapshot, top bool) error {
 			return fmt.Errorf("note text must be 1-%d characters", maxNoteLen)
 		}
 	}
+	if b.PR != "" && b.Type != "code" {
+		return fmt.Errorf("pr only applies to code blocks; a hunk already belongs to its pull request")
+	}
 	if (b.Columns != nil || b.Cells != nil) && b.Type != "table" {
 		return fmt.Errorf("columns and cells only apply to table blocks")
 	}
@@ -299,6 +314,9 @@ func validateBlock(b Block, snap session.Snapshot, top bool) error {
 		}
 		if b.Ref != "head" && b.Ref != "base" {
 			return fmt.Errorf("code.ref must be head or base")
+		}
+		if _, ok := snap.Part(b.PR); !ok {
+			return fmt.Errorf("code.pr %q is not a pull request of this session (use a key from the bundle: %s)", b.PR, partKeys(snap))
 		}
 		if b.StartLine < 1 || b.EndLine < b.StartLine || b.EndLine-b.StartLine >= maxCodeLines {
 			return fmt.Errorf("code needs 1 <= startLine <= endLine and at most %d lines", maxCodeLines)
@@ -408,11 +426,20 @@ func linesIn(hunk forge.Hunk, side string, start, end int) (forge.DiffLine, forg
 	return *first, *last, nil
 }
 
-// FileReader reads a file at a commit SHA.
-type FileReader func(ctx context.Context, sha, path string) ([]byte, error)
+func partKeys(snap session.Snapshot) string {
+	var keys []string
+	for _, p := range snap.Parts() {
+		keys = append(keys, p.Key)
+	}
+	return strings.Join(keys, ", ")
+}
+
+// FileReader reads a file of a pull request's repository at a commit SHA.
+type FileReader func(ctx context.Context, pr forge.PullRequest, sha, path string) ([]byte, error)
 
 // Resolve fills the rows of every code block from the repository at the snapshot's base or head SHA,
-// so code shown outside the diff is never pasted by the agent.
+// so code shown outside the diff is never pasted by the agent. In a multi-PR session a block's pr picks
+// the repository; it is rewritten to the PR's full key so the browser can label it.
 func Resolve(ctx context.Context, blocks []*Block, snap session.Snapshot, read FileReader) error {
 	cache := map[string][]string{}
 	var fill func(b *Block) error
@@ -430,14 +457,21 @@ func Resolve(ctx context.Context, blocks []*Block, snap session.Snapshot, read F
 		if b.Type != "code" {
 			return nil
 		}
-		sha := snap.PullRequest.HeadSHA
-		if b.Ref == "base" {
-			sha = snap.PullRequest.BaseSHA
+		part, ok := snap.Part(b.PR)
+		if !ok {
+			return fmt.Errorf("unknown pull request %q", b.PR)
 		}
-		key := sha + "\x00" + b.Path
+		if snap.IsMulti() {
+			b.PR = part.Key
+		}
+		sha := part.PullRequest.HeadSHA
+		if b.Ref == "base" {
+			sha = part.PullRequest.BaseSHA
+		}
+		key := part.Key + "\x00" + sha + "\x00" + b.Path
 		lines, ok := cache[key]
 		if !ok {
-			data, err := read(ctx, sha, b.Path)
+			data, err := read(ctx, part.PullRequest, sha, b.Path)
 			if err != nil {
 				return fmt.Errorf("read %s at %s: %w", b.Path, b.Ref, err)
 			}
