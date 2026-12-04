@@ -20,9 +20,11 @@ import (
 const patch = "@@ -10,3 +10,4 @@ class Guard\n context\n-    old();\n+    new();\n+    again();\n tail"
 
 type fakeForge struct {
-	mu      sync.Mutex
-	head    string
-	reviews []forge.Review
+	mu       sync.Mutex
+	head     string
+	reviews  []forge.Review
+	reviewed []string // owner/repo of each submitted review
+	reads    []string // owner/repo@sha:path of each file read
 }
 
 func (f *fakeForge) LoadPullRequest(_ context.Context, r forge.PullRequestURL) (forge.PullRequest, []forge.ChangedFile, error) {
@@ -32,14 +34,18 @@ func (f *fakeForge) LoadPullRequest(_ context.Context, r forge.PullRequestURL) (
 		[]forge.ChangedFile{{Path: "src/Guard.php", Status: "modified", Hunks: forge.SplitHunks("src/Guard.php", patch)}}, nil
 }
 
-func (f *fakeForge) ReadFile(_ context.Context, _ forge.PullRequest, sha, path string) ([]byte, error) {
+func (f *fakeForge) ReadFile(_ context.Context, pr forge.PullRequest, sha, path string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads = append(f.reads, pr.Owner+"/"+pr.Repo+"@"+sha+":"+path)
 	return []byte("<?php\nfunction caller() {\n    guard();\n}\n"), nil
 }
 
-func (f *fakeForge) SubmitReview(_ context.Context, _ forge.PullRequest, r forge.Review) error {
+func (f *fakeForge) SubmitReview(_ context.Context, pr forge.PullRequest, r forge.Review) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reviews = append(f.reviews, r)
+	f.reviewed = append(f.reviewed, pr.Owner+"/"+pr.Repo)
 	return nil
 }
 

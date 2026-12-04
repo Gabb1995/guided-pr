@@ -10,9 +10,12 @@
   const md = s => String(s ?? '').trim().split(/\n\s*\n/).map(p => `<p>${inline(p.replace(/\n/g, ' '))}</p>`).join('');
   const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
   const short = p => String(p || '').split('/').slice(-2).join('/');
+  // "owner/repo#12" -> "repo#12": which pull request a block belongs to, in multi-PR sessions.
+  const prLabel = key => String(key || '').split('/').pop();
+  const repoTag = key => key ? `<span class="blk-repo" title="${esc(key)}">${esc(prLabel(key))}</span>` : '';
 
-  function head(label, path, extra) {
-    return el('div', 'blk-head', (label ? `<span class="blk-label">${esc(label)}</span>` : '') +
+  function head(label, path, extra, pr) {
+    return el('div', 'blk-head', repoTag(pr) + (label ? `<span class="blk-label">${esc(label)}</span>` : '') +
       `<span class="blk-path" title="${esc(path)}">‎${esc(path)}</span>` + (extra || ''));
   }
 
@@ -31,7 +34,7 @@
     const h = ctx.hunks[b.hunkId];
     const wrap = el('figure', 'blk blk-code');
     if (!h) { wrap.append(el('div', 'blk-missing', 'Unknown hunk ' + esc(b.hunkId))); return wrap; }
-    wrap.append(head(b.label, h.path, `<span class="blk-stat"><b class="plus">+${h.additions}</b> <b class="minus">−${h.deletions}</b></span>`));
+    wrap.append(head(b.label, h.path, `<span class="blk-stat"><b class="plus">+${h.additions}</b> <b class="minus">−${h.deletions}</b></span>`, h.pr));
     const focus = new Set(b.focusKeys || []);
     if (b.side && b.startLine) for (let n = b.startLine; n <= (b.endLine || b.startLine); n++) focus.add(b.side + ':' + n);
     const table = el('div', 'diff'), notes = notesBy(b);
@@ -39,7 +42,7 @@
       const side = r.t === 'del' ? 'old' : 'new', n = side === 'old' ? r.o : r.n;
       const row = el('div', `dl ${r.t}${focus.has(side + ':' + n) ? ' focus' : ''}`,
         `<span class="ln">${r.o || ''}</span><span class="ln">${r.n || ''}</span><span class="sg">${r.t === 'add' ? '+' : r.t === 'del' ? '−' : ''}</span><code>${r.html || ' '}</code>`);
-      Object.assign(row.dataset, { src: b.hunkId, hunk: b.hunkId, path: h.path, side, line: n });
+      Object.assign(row.dataset, { src: b.hunkId, hunk: b.hunkId, path: h.path, side, line: n, pr: h.pr || '' });
       table.append(row, ...noteRows(notes.get(side + ':' + n)));
     }
     wrap.append(table);
@@ -48,12 +51,12 @@
 
   function code(b) {
     const wrap = el('figure', 'blk blk-code');
-    wrap.append(head(b.label, b.path, `<span class="blk-tag">${b.ref === 'base' ? 'before this change' : 'repo'} · outside the diff</span>`));
+    wrap.append(head(b.label, b.path, `<span class="blk-tag">${b.ref === 'base' ? 'before this change' : 'repo'} · outside the diff</span>`, b.pr));
     const table = el('div', 'diff'), notes = notesBy(b);
     const focus = new Set(b.focusKeys || []);
     for (const r of b.rows || []) {
       const row = el('div', `dl ctx${focus.has('new:' + r.n) ? ' focus' : ''}`, `<span class="ln"></span><span class="ln">${r.n}</span><span class="sg"></span><code>${r.html || esc(r.text) || ' '}</code>`);
-      Object.assign(row.dataset, { src: `code:${b.ref}:${b.path}`, path: b.path, ref: b.ref, side: 'new', line: r.n });
+      Object.assign(row.dataset, { src: `code:${b.pr || ''}:${b.ref}:${b.path}`, path: b.path, ref: b.ref, side: 'new', line: r.n, pr: b.pr || '' });
       table.append(row, ...noteRows(notes.get('new:' + r.n)));
     }
     wrap.append(table);
@@ -125,11 +128,12 @@
   // A draft comment the agent wrote. Only the reviewer can post it.
   function comment(b, ctx) {
     const h = ctx.hunks[b.hunkId];
-    const where = `${h ? h.path : '?'}:${b.startLine}${b.endLine !== b.startLine ? '–' + b.endLine : ''}`;
+    const where = `${h && h.pr ? prLabel(h.pr) + ' · ' : ''}${h ? h.path : '?'}:${b.startLine}${b.endLine !== b.startLine ? '–' + b.endLine : ''}`;
+    const host = ctx.hostOf ? ctx.hostOf(b.hunkId) : ctx.host;
     const wrap = el('div', 'blk blk-comment');
     wrap.innerHTML = `<div class="cm-head"><span class="cm-tag">Draft comment</span><span class="cm-where" title="${esc(where)}">${esc(where)}</span></div>
       <textarea rows="3"></textarea>
-      <div class="cm-actions"><span class="cm-note">Queued comments are sent to ${esc(ctx.host)} together when you finish.</span><button class="cm-discard">Discard</button><button class="cm-post">Add to review</button></div>`;
+      <div class="cm-actions"><span class="cm-note">Queued comments are sent to ${esc(host)} together when you finish.</span><button class="cm-discard">Discard</button><button class="cm-post">Add to review</button></div>`;
     const ta = wrap.querySelector('textarea');
     ta.value = b.body;
     const fit = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 2 + 'px'; };
@@ -139,10 +143,10 @@
     const mark = state => {
       ta.disabled = true; wrap.classList.add('posted');
       wrap.querySelector('.cm-tag').textContent = state === 'sent' ? 'Sent' : 'Queued';
-      actions.innerHTML = `<span class="cm-note">${state === 'sent' ? `Sent to ${esc(ctx.host)}.` : 'In your review. You can edit or drop it when you finish.'}</span>`;
+      actions.innerHTML = `<span class="cm-note">${state === 'sent' ? `Sent to ${esc(host)}.` : 'In your review. You can edit or drop it when you finish.'}</span>`;
     };
     if (done) { ta.value = done.body; mark(done.state); return wrap; }
-    if (ctx.reviewSent && ctx.reviewSent()) { ta.disabled = true; actions.innerHTML = '<span class="cm-note">The review was already sent.</span>'; return wrap; }
+    if (ctx.reviewSent && ctx.reviewSent(b)) { ta.disabled = true; actions.innerHTML = '<span class="cm-note">The review was already sent.</span>'; return wrap; }
     wrap.querySelector('.cm-discard').onclick = () => { wrap.classList.add('discarded'); ta.disabled = true; actions.innerHTML = '<span class="cm-note">Discarded.</span>'; };
     const post = wrap.querySelector('.cm-post');
     post.onclick = async () => {
@@ -166,5 +170,5 @@
     }
   }
 
-  window.Blocks = { render, md, inline, esc, el, short, VISUAL: new Set(['hunk', 'code', 'diagram', 'table', 'compare']) };
+  window.Blocks = { render, md, inline, esc, el, short, prLabel, VISUAL: new Set(['hunk', 'code', 'diagram', 'table', 'compare']) };
 })();

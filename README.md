@@ -47,6 +47,10 @@ curl -fsSL https://raw.githubusercontent.com/Gabb1995/guided-pr/main/install.sh 
 
 > Give me a guided review of https://github.com/OWNER/REPO/pull/123
 
+For a change that spans repositories, give it every PR (e.g. "…of FRONTEND_URL together with
+BACKEND_URL"): one walkthrough follows the change across both, every hunk is labelled with its PR, and
+**Finish** sends one review to each.
+
 It writes the walkthrough, opens it at `http://localhost:8787/reviews/…`, and stays connected to
 answer what you ask in the page. Click **Finish** when you're done: it lists the comments you queued so you can edit or drop them, then sends them as one review (comment, approve, or request changes on GitHub). With nothing queued it offers to approve the MR/PR right there.
 
@@ -77,7 +81,7 @@ you:   Finish ──▶ guided-pr next exits 4 and the agent stops listening
 | `guided-pr install-skill --claude\|--opencode` | Install the agent skill matching this binary |
 | `guided-pr doctor` | Check that `glab` / `gh` are installed and logged in |
 | `guided-pr version` | Print the version |
-| `guided-pr new URL` | Create a session from an MR/PR URL |
+| `guided-pr new URL [URL...]` | Create a session from an MR/PR URL; several URLs are reviewed together (first is primary) |
 | `guided-pr bundle SESSION` | Print the snapshot (files, hunks, SHAs) |
 | `guided-pr deck SESSION FILE` | Import a `review-deck.v1` deck |
 | `guided-pr next SESSION [--wait 25m]` | Wait for the next question; exit 0 question, 3 timeout, 4 finished |
